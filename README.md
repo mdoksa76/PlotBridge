@@ -25,6 +25,13 @@ Plotting is done by a small external Python builder using
 - **Definite integral** on [a, b] — Riemann (left/mid/right) and Simpson,
   each shown with its value and the error against the exact SymPy result;
   checkboxes pick which methods appear in the legend
+- **Curve fit** (x y data → curve) — linear, polynomial, exponential,
+  logarithmic, power and gaussian; the fitted equation and R² appear in the
+  legend. Data comes from manual entry, a **CSV/TXT file**, or the current
+  **Calc selection** (comma decimals and a header row used as the axis name are
+  recognised; axis limits are auto-fitted from the series). An optional
+  **“+ best”** checkbox overlays an automatically chosen model (ranked by
+  complexity-penalised adjusted R²) so you can judge it against your own.
 - **3D surface** z = f(x, y)
 - **3D cylindrical** z = f(r, θ)
 - **3D spherical** r = f(θ, φ)
@@ -41,8 +48,12 @@ Plot Bridge is a thin LibreOffice wrapper; the actual plotting runs in your
 **system Python 3**, which must have the scientific stack installed:
 
 ```
-python3 -m pip install sympy numpy matplotlib
+python3 -m pip install sympy numpy matplotlib scipy
 ```
+
+(`scipy` is only needed for the non-linear curve fits — exponential,
+logarithmic, power and gaussian; linear and polynomial fits and every other
+plot type work without it.)
 
 - **Linux:** works out of the box once the modules above are installed.
 - **Windows:** needs a system Python 3 with those modules; the extension

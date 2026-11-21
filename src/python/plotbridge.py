@@ -35,6 +35,7 @@ import uno
 import unohelper
 from com.sun.star.task import XJobExecutor
 from com.sun.star.awt import XItemListener
+from com.sun.star.awt import XActionListener
 
 # ---- configuration -------------------------------------------------------
 # Where to find the system Python and the builder. Kept as module constants
@@ -142,12 +143,14 @@ SPEC_PROP = "PlotBridgeSpec"
 
 # dropdown order; index in ListBox == index here
 KIND_ORDER = ("2d", "parametric", "polar", "implicit",
-              "inequalities", "derivative", "integral",
+              "inequalities", "derivative", "integral", "fit",
               "3d", "cylindrical", "spherical", "param_surface")
 
 # 3D surface colormaps (matplotlib names). Easy to extend.
 CMAPS = ["viridis", "plasma", "inferno", "coolwarm", "ocean",
          "terrain", "gray", "cividis", "jet"]
+
+FIT_MODELS = ["linear", "polynomial", "exp", "log", "power", "gaussian"]
 
 # Built-in examples per plot type. Each is (label, fields-dict). Fields map to
 # the dialog controls that example should fill. Easy to extend.
@@ -211,6 +214,18 @@ EXAMPLES = {
         ("Line  ∫₀³ 2x+1", {"func": ["2x+1"], "ab": ("0", "3"), "nsub": "6"}),
         ("Cosine  ∫₀^{π/2} cos x", {"func": ["cos(x)"], "ab": ("0", "pi/2"),
                                     "nsub": "10"}),
+    ],
+    "fit": [
+        ("Linear data", {"data": "1 2,1\n2 3,9\n3 6,2\n4 8,0\n5 10,1",
+                         "model": "linear"}),
+        ("Quadratic data", {"data": "-2 4,1\n-1 1,0\n0 0,1\n1 0,9\n2 4,2",
+                            "model": "polynomial", "degree": "2"}),
+        ("Exponential", {"data": "0 1,0\n1 2,7\n2 7,4\n3 20\n4 55",
+                         "model": "exp"}),
+        ("Power  y=a·x^b", {"data": "1 2,0\n2 5,7\n3 10,4\n4 16\n5 22,4",
+                            "model": "power"}),
+        ("Gaussian peak", {"data": "0 0,2\n1 1,0\n2 3,5\n3 5,0\n4 3,5\n5 1,0\n"
+                           "6 0,2", "model": "gaussian"}),
     ],
     "3d": [
         ("Linear  x+y", {"f3": "x+y", "x": ("-5", "5")}),
@@ -333,6 +348,221 @@ def _msgbox(parent_peer, message, title="Plot Bridge", kind="errorbox"):
     return box.execute()
 
 
+# ---- fit data sources (CSV file, Calc selection) -------------------------
+def _num_or_none(tok):
+    """One cell/token → float, honouring HR decimal comma. None if not numeric."""
+    if tok is None:
+        return None
+    t = str(tok).strip().replace("﻿", "")
+    if t == "":
+        return None
+    # HR decimal comma: '3,14' → '3.14' (only when it's the lone separator)
+    if t.count(",") == 1 and "." not in t:
+        t = t.replace(",", ".")
+    try:
+        return float(t)
+    except Exception:
+        return None
+
+
+def _rows_to_points(rows):
+    """rows: list of lists of raw cell strings. Pick the two columns that
+    yield the most (x, y) numeric pairs, skipping header/blank lines.
+    Returns (points, xcol_idx, ycol_idx) or ([], None, None)."""
+    # candidate numeric columns = those numeric on most rows
+    width = max((len(r) for r in rows), default=0)
+    if width < 2:
+        return [], None, None
+    numeric_hits = [0] * width
+    for r in rows:
+        for i in range(width):
+            if i < len(r) and _num_or_none(r[i]) is not None:
+                numeric_hits[i] += 1
+    # order columns by how often they are numeric, keep original index order
+    cols = [i for i in range(width) if numeric_hits[i] > 0]
+    cols.sort(key=lambda i: (-numeric_hits[i], i))
+    if len(cols) < 2:
+        return [], None, None
+    xi, yi = sorted(cols[:2])
+    pts = []
+    for r in rows:
+        if xi < len(r) and yi < len(r):
+            x = _num_or_none(r[xi])
+            y = _num_or_none(r[yi])
+            if x is not None and y is not None:
+                pts.append((x, y))
+    return pts, xi, yi
+
+
+def _header_name(rows, col):
+    """If the first row is non-numeric at col (a header), return its label."""
+    if not rows:
+        return None
+    first = rows[0]
+    if col < len(first):
+        cell = str(first[col]).strip().replace("﻿", "")
+        if cell and _num_or_none(cell) is None:
+            return cell
+    return None
+
+
+def _read_csv_file(path):
+    """Read a delimited text file → (points, xname, yname).
+    Block-votes tab/semicolon/comma/whitespace so HR files (comma decimals,
+    semicolon or whitespace separators) parse correctly."""
+    import io
+    with io.open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+        text = fh.read()
+    raw_lines = [ln for ln in text.splitlines()
+                 if ln.strip() and not ln.lstrip().startswith("#")]
+    if not raw_lines:
+        return [], None, None
+    best = ([], None, None)
+    best_key = (-1, -1)
+    best_rows = None
+    for sep in ("\t", ";", ",", "ws"):
+        rows = []
+        for ln in raw_lines:
+            if sep == "ws":
+                parts = ln.split()
+            else:
+                parts = ln.split(sep)
+            rows.append([p.strip() for p in parts])
+        pts, xi, yi = _rows_to_points(rows)
+        # cleanliness: data rows that split into exactly two numeric tokens —
+        # rewards the true separator over one that splits a decimal comma or a
+        # whitespace column by accident (which leaves 3+ tokens per line).
+        clean = sum(1 for r in rows
+                    if len(r) == 2
+                    and _num_or_none(r[0]) is not None
+                    and _num_or_none(r[1]) is not None)
+        key = (len(pts), clean)
+        if key > best_key:
+            best_key = key
+            best = (pts, xi, yi)
+            best_rows = rows
+    pts, xi, yi = best
+    xname = _header_name(best_rows, xi) if xi is not None else None
+    yname = _header_name(best_rows, yi) if yi is not None else None
+    return pts, xname, yname
+
+
+def _read_calc_selection():
+    """Read the current Calc selection → (points, xname, yname).
+    Two-column (or two-row) block; orientation follows the user's shape.
+    A non-numeric lead cell is treated as the axis name."""
+    comp = _desktop().getCurrentComponent()
+    try:
+        sel = comp.getCurrentSelection()
+    except Exception:
+        return [], None, None, "No selection. Select two columns (or rows) in Calc."
+    if sel is None:
+        return [], None, None, "No selection. Select two columns (or rows) in Calc."
+    # a single rectangular range exposes getDataArray(); a multi-range does not
+    try:
+        data = sel.getDataArray()
+    except Exception:
+        return [], None, None, ("Select a single rectangular block of two "
+                                "columns or two rows.")
+    rows = [list(r) for r in data]
+    if not rows:
+        return [], None, None, "The selection is empty."
+    ncol = max((len(r) for r in rows), default=0)
+    nrow = len(rows)
+    # decide orientation: by variable (columns) is the default; if the block
+    # is 2 rows and many columns, the user laid it out by row → transpose.
+    if nrow == 2 and ncol > 2:
+        rows = [list(c) for c in zip(*rows)]  # → column layout
+    pts, xi, yi = _rows_to_points([[("" if c is None else str(c)) for c in r]
+                                   for r in rows])
+    if not pts:
+        return [], None, None, ("Couldn't find two numeric columns in the "
+                                "selection.")
+    xname = _header_name([[("" if c is None else str(c)) for c in r]
+                          for r in rows], xi)
+    yname = _header_name([[("" if c is None else str(c)) for c in r]
+                          for r in rows], yi)
+    return pts, xname, yname, None
+
+
+def _points_to_text(points):
+    """[(x, y), …] → 'x y' lines for the data textbox."""
+    out = []
+    for x, y in points:
+        out.append("%s %s" % (_fmt_cell(x), _fmt_cell(y)))
+    return "\n".join(out)
+
+
+def _fmt_cell(v):
+    """Compact numeric text for the data box (dot decimals; builder re-parses)."""
+    if v == int(v):
+        return str(int(v))
+    return ("%.10g" % v)
+
+
+def _nice_quantum(margin):
+    """Largest 'nice' number (1, 2, 2.5, 5 × 10ⁿ) not exceeding the margin —
+    the resolution we snap bounds to, so rounding works at any scale
+    (10⁻⁶ … 10⁹) without moving a bound by more than ~one margin."""
+    if margin <= 0:
+        return 1.0
+    mag = 10.0 ** _math.floor(_math.log10(margin))
+    best = mag
+    for m in (1.0, 2.0, 2.5, 5.0):
+        if m * mag <= margin * 1.0000001:
+            best = m * mag
+    return best
+
+
+def _clean_to(v, q):
+    """Snap v to the quantum grid and strip binary-float noise."""
+    if q <= 0:
+        return v
+    r = round(v / q) * q
+    dec = max(0, -int(_math.floor(_math.log10(q))) + 2)
+    return round(r, dec)
+
+
+def _nice_range(vals, is_x=True):
+    """Readable axis bounds for a data series: round numbers that bracket the
+    data with a small margin, scale-independent. On an even x grid the margin
+    is half the step (points sit off the frame); otherwise 5% of the span.
+    Returns (lo, hi) as display strings, or None for an empty series."""
+    if not vals:
+        return None
+    lo = min(vals)
+    hi = max(vals)
+    span = hi - lo
+    if span <= 0:
+        # flat series: open a symmetric window around the single value
+        d = abs(lo) * 0.1 or 1.0
+        lo, hi = lo - d, hi + d
+        span = hi - lo
+    regular = False
+    if is_x and len(vals) > 1:
+        sv = sorted(set(vals))
+        steps = [b - a for a, b in zip(sv, sv[1:]) if b > a]
+        if steps and (max(steps) - min(steps)) <= 1e-9 * max(steps):
+            margin = min(steps) / 2.0   # even grid → half-step breathing room
+            regular = True
+        else:
+            margin = span * 0.05
+    else:
+        margin = span * 0.05
+    q = _nice_quantum(margin)
+    lo2 = _clean_to(_math.floor((lo - margin) / q) * q, q)
+    hi2 = _clean_to(_math.ceil((hi + margin) / q) * q, q)
+    # a strictly one-signed series keeps its sign on an irregular grid (don't
+    # invent a negative axis for all-positive data); an even grid may reach
+    # past zero because the half-step margin is deliberate
+    if not regular:
+        if lo >= 0 and lo2 < 0:
+            lo2 = 0.0
+        if hi <= 0 and hi2 > 0:
+            hi2 = 0.0
+    return _fmt_cell(lo2), _fmt_cell(hi2)
+
+
 # ---- dialog construction (built in code, no .xdl) ------------------------
 def _add(model, ctrl_type, name, props):
     c = model.createInstance("com.sun.star.awt.UnoControl%sModel" % ctrl_type)
@@ -370,6 +600,7 @@ def _build_dialog(spec=None):
                          "2D inequalities  (max 2)",
                          "Derivatives  f, f', f''…",
                          "Definite integral  ∫[a,b]",
+                         "Fit  (data → curve)",
                          "3D surface  z = f(x, y)",
                          "3D cylindrical  z = f(r, θ)",
                          "3D spherical  r = f(θ, φ)",
@@ -381,7 +612,7 @@ def _build_dialog(spec=None):
     _add(dmodel, "FixedText", "lblFunc", dict(
         PositionX=6, PositionY=y, Width=200, Height=10,
         Label=("Surface z = f(x, y):" if kind == "3d"
-               else "Functions of x (one per line):")))
+               else "Functions of x, one per line (x=3 → vertical):")))
     y += 12
     funcs = spec.get("functions") or []
     if isinstance(funcs, str):
@@ -390,6 +621,15 @@ def _build_dialog(spec=None):
         f3 = spec.get("function3d")
         if f3:
             funcs = [f3]
+    if kind == "fit" and not funcs:
+        # fit data is stored as the raw 'data' text (points), not 'functions';
+        # seed the data box from it so Replot shows the earlier dataset
+        dtxt = spec.get("data")
+        if not dtxt:
+            pts = spec.get("points") or []
+            dtxt = "\n".join("%s %s" % (a, b) for a, b in pts)
+        if dtxt:
+            funcs = str(dtxt).splitlines()
     _add(dmodel, "Edit", "txtFunc", dict(
         PositionX=6, PositionY=y, Width=218, Height=44,
         MultiLine=True, VScroll=True,
@@ -444,6 +684,7 @@ def _build_dialog(spec=None):
         return "" if v in (None, "") else str(v)
 
     # parameter range (t or theta) — shown for parametric & polar
+    param_y = y  # this band is reused by the derived-surface domain row
     tr = spec.get("trange")
     _add(dmodel, "FixedText", "lblParam", dict(
         PositionX=6, PositionY=y + 2, Width=30, Height=10, Label="t:"))
@@ -485,6 +726,24 @@ def _build_dialog(spec=None):
     _add(dmodel, "Edit", "txtIntN", dict(
         PositionX=156, PositionY=y, Width=30, Height=12,
         Text=str(spec.get("nsub", 10))))
+
+    # --- fit controls: model + degree. Overlays the t: band. ---
+    _add(dmodel, "FixedText", "lblFitM", dict(
+        PositionX=6, PositionY=y + 2, Width=24, Height=10, Label="Model:"))
+    fm = _add(dmodel, "ListBox", "lstFitModel", dict(
+        PositionX=32, PositionY=y, Width=96, Height=14, Dropdown=True))
+    fm.StringItemList = tuple(FIT_MODELS)
+    cur_fm = (spec.get("model") or "linear").lower()
+    fm.SelectedItems = (FIT_MODELS.index(cur_fm) if cur_fm in FIT_MODELS else 0,)
+    _add(dmodel, "FixedText", "lblFitDeg", dict(
+        PositionX=136, PositionY=y + 2, Width=22, Height=10, Label="deg"))
+    _add(dmodel, "Edit", "txtFitDeg", dict(
+        PositionX=158, PositionY=y, Width=18, Height=12,
+        Text=str(spec.get("degree", 2))))
+    # compare-with-best: right end of the model band (fit-only overlay)
+    _add(dmodel, "CheckBox", "chkFitBest", dict(
+        PositionX=180, PositionY=y + 1, Width=44, Height=11, Label="+ best",
+        State=1 if spec.get("compare") else 0))
     y += 16
 
     xr = spec.get("xrange") or [-10, 10]
@@ -557,6 +816,33 @@ def _build_dialog(spec=None):
               "txtZMin", _s(grid.get("z_minor")))
     y += 15
 
+    # --- parameter-domain row (cyl/sph/param_surface only). Reuses the SAME
+    #     band as the parametric/polar "t:" range row (free for these types),
+    #     so it adds no dialog height. One compact row holds BOTH parameters;
+    #     the listener shows it and sets the labels per type. ---
+    p1 = spec.get("param1_range") or [None, None]
+    p2 = spec.get("param2_range") or [None, None]
+    _add(dmodel, "FixedText", "lblP1", dict(
+        PositionX=6, PositionY=param_y + 2, Width=14, Height=10, Label="r"))
+    _add(dmodel, "Edit", "txtP1min", dict(
+        PositionX=22, PositionY=param_y, Width=32, Height=12,
+        Text="" if p1[0] is None else _s(p1[0])))
+    _add(dmodel, "FixedText", "lblP1to", dict(
+        PositionX=56, PositionY=param_y + 2, Width=8, Height=10, Label=".."))
+    _add(dmodel, "Edit", "txtP1max", dict(
+        PositionX=64, PositionY=param_y, Width=32, Height=12,
+        Text="" if p1[1] is None else _s(p1[1])))
+    _add(dmodel, "FixedText", "lblP2", dict(
+        PositionX=118, PositionY=param_y + 2, Width=14, Height=10, Label="θ"))
+    _add(dmodel, "Edit", "txtP2min", dict(
+        PositionX=134, PositionY=param_y, Width=32, Height=12,
+        Text="" if p2[0] is None else _s(p2[0])))
+    _add(dmodel, "FixedText", "lblP2to", dict(
+        PositionX=168, PositionY=param_y + 2, Width=8, Height=10, Label=".."))
+    _add(dmodel, "Edit", "txtP2max", dict(
+        PositionX=176, PositionY=param_y, Width=32, Height=12,
+        Text="" if p2[1] is None else _s(p2[1])))
+
     # --- POLAR block: occupies the same vertical band as the cartesian axis
     # rows above (listener shows one or the other, so no empty gap). ---
     py = axis_y0
@@ -595,6 +881,13 @@ def _build_dialog(spec=None):
     dirb.StringItemList = ("CCW (math)", "CW (clock)")
     dirb.SelectedItems = (1 if (spec.get("theta_dir") or "ccw").lower() == "cw"
                           else 0,)
+    py += 16
+    # row 3: allow negative r (default ON — full rose like Wolfram)
+    _an = spec.get("allow_neg_r")
+    _add(dmodel, "CheckBox", "chkNegR", dict(
+        PositionX=6, PositionY=py, Width=218, Height=11,
+        Label="Allow negative r (full rose; r<0 mirrored through origin)",
+        State=0 if _an is False else 1))
     # note: y stays at the cartesian flow; polar rows are overlaid in that band
 
     _add(dmodel, "FixedText", "hintAuto", dict(
@@ -664,6 +957,20 @@ def _build_dialog(spec=None):
     _add(dmodel, "CheckBox", "chkMS", dict(
         PositionX=152, PositionY=y + 1, Width=56, Height=11, Label="Simpson",
         State=1 if "simpson" in _meth else 0))
+
+    # --- fit data source (fit only; overlays the colormap band) ---
+    _add(dmodel, "FixedText", "lblFitSrc", dict(
+        PositionX=6, PositionY=y + 2, Width=30, Height=10, Label="Source:"))
+    fs = _add(dmodel, "ListBox", "lstFitSrc", dict(
+        PositionX=38, PositionY=y, Width=70, Height=14, Dropdown=True))
+    fs.StringItemList = ("Manual", "CSV file", "Calc selection")
+    fs.SelectedItems = (0,)
+    _add(dmodel, "Button", "btnFitBrowse", dict(
+        PositionX=112, PositionY=y, Width=44, Height=13, Label="Browse…",
+        Enabled=False))
+    _add(dmodel, "Button", "btnFitCalc", dict(
+        PositionX=160, PositionY=y, Width=52, Height=13, Label="Read Calc",
+        Enabled=False))
     y += 18
 
     # --- examples dropdown (list filled per type by the listener) ---
@@ -725,16 +1032,18 @@ def _build_dialog(spec=None):
         is_ineq = (k == "inequalities")
         is_deriv = (k == "derivative")
         is_integ = (k == "integral")
+        is_fit = (k == "fit")
         uses_param_range = is_param or is_polar  # t / theta
 
         # input label text (for the multiline/functions field)
         labels = {
-            "2d": "Functions of x (one per line):",
+            "2d": "Functions of x, one per line (x=3 → vertical):",
             "polar": "r(θ)  (one per line):",
             "implicit": "F(x, y)  (curve is F = 0; one per line):",
             "inequalities": "Inequalities (max 2; e.g. y < x^2-1):",
             "derivative": "Function f(x)  (first line):",
             "integral": "Function f(x)  (first line):",
+            "fit": "Data points — x y per line (comma decimals ok):",
             "3d": "Surface z = f(x, y):",
             "cylindrical": "Surface z = f(r, θ):",
             "spherical": "Radius r = f(θ, φ):",
@@ -782,44 +1091,73 @@ def _build_dialog(spec=None):
         # integral method checkboxes — overlay the colormap band
         for n in ("lblIntM", "chkML", "chkMM", "chkMR", "chkMS"):
             vis(n, is_integ)
+        # fit controls (model + degree + compare) — overlay the t: band
+        for n in ("lblFitM", "lstFitModel", "lblFitDeg", "txtFitDeg",
+                  "chkFitBest"):
+            vis(n, is_fit)
+        # fit data source (manual/csv/calc) — overlay the colormap band
+        for n in ("lblFitSrc", "lstFitSrc", "btnFitBrowse", "btnFitCalc"):
+            vis(n, is_fit)
+        if is_fit:
+            _apply_fit_source()
 
         # view angles + colormap — every 3D surface
         for n in ("lblView", "txtElev", "txtAzim", "lblCmap", "lstCmap"):
             vis(n, is_surf)
-        # Z axis row — only cartesian 3D surface (others have no z label/range
-        # in the cartesian sense; z is derived)
-        for n in ("lblZ", "txtZL", "txtZmin", "txtZmax", "txtZMaj", "txtZMin"):
-            vis(n, is_3d)
+        is_derived_surf = k in ("cylindrical", "spherical", "param_surface")
 
-        # X/Y axis rows serve as the two parameter ranges for 3D surfaces too.
-        # Hidden only for polar (its own block) — shown for everything else.
+        # X/Y/Z axis rows are the GRAPH's cartesian axes.
+        #  - 3D surface: x,y are the function domain AND the graph axes (same
+        #    thing), z is the value → full x/y/z rows.
+        #  - cyl/sph/param_surface: the graph is still cartesian x,y,z (the
+        #    surface lives in space), so they get the SAME full x/y/z rows; the
+        #    parameter domain (r/θ, θ/φ, u/v) is a separate row below.
         cart = not is_polar
-        # relabel the two range rows for the surface types (domain meaning)
-        pair_labels = {
+        show_xyz = cart and (k in ("2d", "implicit", "3d", "inequalities",
+                                   "derivative", "integral", "parametric",
+                                   "fit",
+                                   "cylindrical", "spherical", "param_surface"))
+        wants_z = is_3d or is_derived_surf
+        # axis letters stay x/y/z for every cartesian plot (never relabelled)
+        for lbl, txt in (("lblX", "X"), ("lblY", "Y"), ("lblZ", "Z")):
+            try:
+                dialog.getControl(lbl).getModel().Label = txt
+            except Exception:
+                pass
+        for n in ("lblX", "txtXmin", "txtXmax",
+                  "lblY", "txtYmin", "txtYmax", "hintAuto"):
+            vis(n, cart)
+        for n in ("lblZ", "txtZL", "txtZmin", "txtZmax", "txtZMaj", "txtZMin"):
+            vis(n, wants_z)
+        for n in ("txtXL", "txtXMaj", "txtXMin",
+                  "txtYL", "txtYMaj", "txtYMin",
+                  "hdrName", "hdrMin", "hdrMax", "hdrMaj", "hdrMin2"):
+            vis(n, show_xyz)
+        try:  # restore standard header labels (polar/others never touch them)
+            dialog.getControl("hdrMin").getModel().Label = "min"
+            dialog.getControl("hdrMax").getModel().Label = "max"
+        except Exception:
+            pass
+
+        # parameter-domain row (derived surfaces only) — on the param band
+        for n in ("lblP1", "txtP1min", "lblP1to", "txtP1max",
+                  "lblP2", "txtP2min", "lblP2to", "txtP2max"):
+            vis(n, is_derived_surf)
+        dom_labels = {
             "cylindrical": ("r", "θ"),
             "spherical": ("θ", "φ"),
             "param_surface": ("u", "v"),
         }
-        pl = pair_labels.get(k)
-        try:
-            dialog.getControl("lblX").getModel().Label = pl[0] if pl else "X"
-            dialog.getControl("lblY").getModel().Label = pl[1] if pl else "Y"
-        except Exception:
-            pass
-        # name/major/minor columns only make sense for true cartesian plots
-        show_axis_extras = cart and (k in ("2d", "implicit", "3d",
-                                           "inequalities", "derivative",
-                                           "integral"))
-        for n in ("lblX", "txtXmin", "txtXmax",
-                  "lblY", "txtYmin", "txtYmax", "hintAuto"):
-            vis(n, cart)
-        for n in ("txtXL", "txtXMaj", "txtXMin",
-                  "txtYL", "txtYMaj", "txtYMin",
-                  "hdrName", "hdrMin", "hdrMax", "hdrMaj", "hdrMin2"):
-            vis(n, show_axis_extras)
+        dl = dom_labels.get(k)
+        if dl:
+            try:
+                dialog.getControl("lblP1").getModel().Label = dl[0]
+                dialog.getControl("lblP2").getModel().Label = dl[1]
+            except Exception:
+                pass
         for n in ("lblRmax", "txtRmax", "lblRstep", "txtRstep",
                   "lblThStep", "txtThStep", "lblZeroAt", "lstZeroAt",
-                  "lblDir", "lstDir"):
+                  "lblDir", "lstDir", "chkNegR"):
             vis(n, is_polar)
 
         # legend: off for single 3D surface, on otherwise
@@ -844,7 +1182,9 @@ def _build_dialog(spec=None):
                    "txtXMaj", "txtXMin", "txtYMaj", "txtYMin",
                    "txtZMaj", "txtZMin", "txtElev", "txtAzim",
                    "txtRmax", "txtRstep", "txtThStep",
-                   "txtNDeriv", "txtIntA", "txtIntB", "txtIntN")
+                   "txtNDeriv", "txtIntA", "txtIntB", "txtIntN",
+                   "txtP1min", "txtP1max", "txtP2min", "txtP2max",
+                   "txtFitDeg")
 
     def _defaults(k):
         d = {n: "" for n in _TYPED_TEXT}
@@ -903,11 +1243,28 @@ def _build_dialog(spec=None):
                 dialog.getControl(name).getModel().Text = val
             except Exception:
                 pass
+
+        def app(name, new_lines, cap=None):
+            """Append example lines to a multiline field instead of overwriting:
+            keep what the user already typed, add the new ones (skip duplicates),
+            optionally cap the total number of lines (e.g. 2 for inequalities)."""
+            new_lines = [s for s in new_lines if s and s.strip()]
+            try:
+                cur = dialog.getControl(name).getModel().Text or ""
+            except Exception:
+                cur = ""
+            lines = [ln for ln in cur.split("\n") if ln.strip()]
+            for ln in new_lines:
+                if ln not in lines:
+                    lines.append(ln)
+            if cap:
+                lines = lines[:cap]
+            st(name, "\n".join(lines))
         # function input per type
-        if "func" in fields:   # multiline list
-            st("txtFunc", "\n".join(fields["func"]))
-        if "ineq" in fields:   # up to 2 inequalities, one per line
-            st("txtFunc", "\n".join([s for s in fields["ineq"] if s]))
+        if "func" in fields:   # multiline list → append, don't overwrite
+            app("txtFunc", fields["func"])
+        if "ineq" in fields:   # up to 2 inequalities, one per line → append
+            app("txtFunc", fields["ineq"], cap=2)
         if "f3" in fields:     # single surface
             st("txtFunc3", fields["f3"])
         if "pairs" in fields:  # parametric curves
@@ -920,11 +1277,19 @@ def _build_dialog(spec=None):
             st("txtUVx", fields["uv"][0])
             st("txtUVy", fields["uv"][1])
             st("txtUVz", fields["uv"][2])
-        # ranges
+        # ranges — for derived surfaces x/y are the PARAMETER DOMAIN (→ P1/P2);
+        # for everyone else they are the graph x/y limits
+        derived = k in ("cylindrical", "spherical", "param_surface")
         if "x" in fields:
-            st("txtXmin", fields["x"][0]); st("txtXmax", fields["x"][1])
+            if derived:
+                st("txtP1min", fields["x"][0]); st("txtP1max", fields["x"][1])
+            else:
+                st("txtXmin", fields["x"][0]); st("txtXmax", fields["x"][1])
         if "y" in fields:
-            st("txtYmin", fields["y"][0]); st("txtYmax", fields["y"][1])
+            if derived:
+                st("txtP2min", fields["y"][0]); st("txtP2max", fields["y"][1])
+            else:
+                st("txtYmin", fields["y"][0]); st("txtYmax", fields["y"][1])
         if "t" in fields:
             st("txtTmin", fields["t"][0]); st("txtTmax", fields["t"][1])
         if "nderiv" in fields:
@@ -933,6 +1298,150 @@ def _build_dialog(spec=None):
             st("txtIntA", fields["ab"][0]); st("txtIntB", fields["ab"][1])
         if "nsub" in fields:
             st("txtIntN", str(fields["nsub"]))
+        if "data" in fields:    # fit point data → overwrite (whole dataset)
+            st("txtFunc", fields["data"])
+        if "model" in fields:
+            try:
+                dialog.getControl("lstFitModel").getModel().SelectedItems = (
+                    FIT_MODELS.index(fields["model"])
+                    if fields["model"] in FIT_MODELS else 0,)
+            except Exception:
+                pass
+        if "degree" in fields:
+            st("txtFitDeg", str(fields["degree"]))
+
+    def _fit_source_idx():
+        try:
+            return int(dialog.getControl("lstFitSrc").getSelectedItemPos())
+        except Exception:
+            return 0
+
+    def _apply_fit_source():
+        """Enable Browse for 'CSV file', Read Calc for 'Calc selection'."""
+        src = _fit_source_idx()   # 0 Manual, 1 CSV, 2 Calc
+        try:
+            dialog.getControl("btnFitBrowse").getModel().Enabled = (src == 1)
+        except Exception:
+            pass
+        try:
+            dialog.getControl("btnFitCalc").getModel().Enabled = (src == 2)
+        except Exception:
+            pass
+
+    def _set_axis_names(xname, yname):
+        """Fill the x/y axis-label fields from data headers, but only when the
+        user hasn't already set a custom label (still the default 'x'/'y')."""
+        def put(ctrl, name, dflt):
+            if not name:
+                return
+            try:
+                m = dialog.getControl(ctrl).getModel()
+                if (m.Text or "").strip() in ("", dflt):
+                    m.Text = name
+            except Exception:
+                pass
+        put("txtXL", xname, "x")
+        put("txtYL", yname, "y")
+
+    def _set_data_ranges(pts):
+        """Fill X/Y min-max from the loaded series (padded), so the graph fits
+        the data instead of the generic −10..10 default. Always overwrites —
+        loading a dataset is the user asking for its range."""
+        if not pts:
+            return
+        xr = _nice_range([p[0] for p in pts], is_x=True)
+        yr = _nice_range([p[1] for p in pts], is_x=False)
+
+        def put(ctrl, val):
+            try:
+                dialog.getControl(ctrl).getModel().Text = val
+            except Exception:
+                pass
+        if xr:
+            put("txtXmin", xr[0]); put("txtXmax", xr[1])
+        if yr:
+            put("txtYmin", yr[0]); put("txtYmax", yr[1])
+
+    def _load_csv():
+        fp = _create("com.sun.star.ui.dialogs.FilePicker")
+        try:
+            from com.sun.star.ui.dialogs.TemplateDescription import FILEOPEN_SIMPLE
+            fp.initialize((FILEOPEN_SIMPLE,))
+        except Exception:
+            pass
+        try:
+            fp.appendFilter("Data files (*.csv;*.txt;*.tsv;*.dat)",
+                            "*.csv;*.txt;*.tsv;*.dat")
+            fp.appendFilter("All files (*.*)", "*.*")
+        except Exception:
+            pass
+        if not fp.execute():
+            return
+        files = fp.getFiles()
+        if not files:
+            return
+        path = uno.fileUrlToSystemPath(files[0])
+        try:
+            pts, xname, yname = _read_csv_file(path)
+        except Exception as e:
+            _msgbox(dialog.getPeer(), "Couldn't read the file:\n%s" % e)
+            return
+        if not pts:
+            _msgbox(dialog.getPeer(),
+                    "No numeric (x, y) rows found in that file.")
+            return
+        try:
+            dialog.getControl("txtFunc").getModel().Text = _points_to_text(pts)
+        except Exception:
+            pass
+        _set_axis_names(xname, yname)
+        _set_data_ranges(pts)
+
+    def _load_calc():
+        try:
+            pts, xname, yname, err = _read_calc_selection()
+        except Exception as e:
+            _msgbox(dialog.getPeer(), "Couldn't read the selection:\n%s" % e)
+            return
+        if err:
+            _msgbox(dialog.getPeer(), err)
+            return
+        try:
+            dialog.getControl("txtFunc").getModel().Text = _points_to_text(pts)
+        except Exception:
+            pass
+        _set_axis_names(xname, yname)
+        _set_data_ranges(pts)
+
+    class _FitSrcListener(unohelper.Base, XItemListener):
+        def itemStateChanged(self, ev):
+            try:
+                _apply_fit_source()
+            except Exception:
+                pass
+
+        def disposing(self, ev):
+            pass
+
+    class _BrowseListener(unohelper.Base, XActionListener):
+        def actionPerformed(self, ev):
+            try:
+                _load_csv()
+            except Exception:
+                pass
+
+        def disposing(self, ev):
+            pass
+
+    class _CalcListener(unohelper.Base, XActionListener):
+        def actionPerformed(self, ev):
+            try:
+                _load_calc()
+            except Exception:
+                pass
+
+        def disposing(self, ev):
+            pass
 
     class _KindListener(unohelper.Base, XItemListener):
         def itemStateChanged(self, ev):
@@ -971,6 +1480,18 @@ def _build_dialog(spec=None):
         pass
     try:
         dialog.getControl("lstEx").addItemListener(_ExListener())
+    except Exception:
+        pass
+    try:
+        dialog.getControl("lstFitSrc").addItemListener(_FitSrcListener())
+    except Exception:
+        pass
+    try:
+        dialog.getControl("btnFitBrowse").addActionListener(_BrowseListener())
+    except Exception:
+        pass
+    try:
+        dialog.getControl("btnFitCalc").addActionListener(_CalcListener())
     except Exception:
         pass
     _apply_kind_visibility(kind if kind in KIND_ORDER else "2d")
@@ -1066,12 +1587,15 @@ def _read_dialog(dialog):
         spec = dict(common)
         spec.update({
             "kind": kind,
-            "xrange": xr2, "yrange": yr2,
             "elev": gnum("txtElev", 30), "azim": gnum("txtAzim", -60),
             "legend": gchk("chkLegend"),
             "cmap": _selected_cmap(),
             "dpi": 120,
+            "zlabel": g("txtZL") or "z",
         })
+        zmin = gnum("txtZmin", None)
+        zmax = gnum("txtZmax", None)
+        zr2 = [zmin, zmax] if (zmin is not None and zmax is not None) else None
         if kind == "param_surface":
             spec.update({
                 "xfunc": g("txtUVx").strip(),
@@ -1081,12 +1605,26 @@ def _read_dialog(dialog):
         else:
             spec["function3d"] = g("txtFunc3").strip()
         if kind == "3d":
-            zmin = gnum("txtZmin", None)
-            zmax = gnum("txtZmax", None)
+            # x,y are both the domain and the graph axes
             spec["xrange"] = xr2 or [-5.0, 5.0]
-            spec["zrange"] = [zmin, zmax] if (zmin is not None
-                                              and zmax is not None) else None
-            spec["zlabel"] = g("txtZL")
+            spec["yrange"] = yr2
+            spec["zrange"] = zr2
+        else:
+            # derived surfaces: parameter domain is its own row (P1/P2); the
+            # x/y/z rows are the GRAPH's cartesian axes (limits + grid).
+            p1min = gnum("txtP1min", None); p1max = gnum("txtP1max", None)
+            p2min = gnum("txtP2min", None); p2max = gnum("txtP2max", None)
+            spec["param1_range"] = ([p1min, p1max]
+                                    if (p1min is not None and p1max is not None)
+                                    else None)
+            spec["param2_range"] = ([p2min, p2max]
+                                    if (p2min is not None and p2max is not None)
+                                    else None)
+            # leave empty = auto: the builder fits the box to the computed
+            # surface (slightly padded) and picks a non-crowded major step.
+            spec["xrange"] = xr2
+            spec["yrange"] = yr2
+            spec["zrange"] = zr2
         return spec
 
     if kind == "parametric":
@@ -1129,6 +1667,7 @@ def _read_dialog(dialog):
             "theta_step": gnum("txtThStep", None),
             "theta_zero": theta_zero,
             "theta_dir": theta_dir,
+            "allow_neg_r": gchk("chkNegR"),
             "legend": gchk("chkLegend"),
         })
         return spec
@@ -1189,6 +1728,28 @@ def _read_dialog(dialog):
             "nsub": int(gnum("txtIntN", 10) or 10),
             "methods": methods,
             "xrange": xr2,
+            "yrange": yr2,
+            "legend": gchk("chkLegend"),
+        })
+        return spec
+
+    if kind == "fit":
+        # model from the fit listbox
+        model = "linear"
+        try:
+            pos = dialog.getControl("lstFitModel").getSelectedItemPos()
+            if 0 <= pos < len(FIT_MODELS):
+                model = FIT_MODELS[pos]
+        except Exception:
+            pass
+        spec = dict(common)
+        spec.update({
+            "kind": "fit",
+            "data": g("txtFunc"),           # raw multiline point data
+            "model": model,
+            "degree": int(gnum("txtFitDeg", 2) or 2),
+            "compare": gchk("chkFitBest"),  # overlay auto best-fit for comparison
+            "xrange": xr2,                  # optional graph limits
             "yrange": yr2,
             "legend": gchk("chkLegend"),
         })
@@ -1499,6 +2060,11 @@ def _do_insert():
             return
         if not spec.get("ab"):
             _msgbox(parent_peer, "Please enter the interval limits a and b.")
+            return
+    elif k == "fit":
+        if not (spec.get("data") or "").strip():
+            _msgbox(parent_peer,
+                    "Enter data points — x y per line (e.g. 1 2,5).")
             return
     else:
         if not spec.get("functions"):

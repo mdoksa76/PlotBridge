@@ -16,8 +16,11 @@ including adding or removing a function — and it is replaced in place.
 Plot types: 2D functions y=f(x), 2D parametric x(t) y(t), polar r(theta),
 implicit F(x,y)=0, 2D inequalities (up to 2, with intersection), derivatives
 (f, f', f'' … with explicit expressions), definite integral on [a,b] (Riemann
-L/M/R + Simpson with error vs the exact SymPy value), 3D surface z=f(x,y), 3D
-cylindrical z=f(r,theta), 3D spherical r=f(theta,phi), and 3D parametric
+L/M/R + Simpson with error vs the exact SymPy value), curve fit (x y data →
+linear/polynomial/exponential/logarithmic/power/gaussian, with equation and R²;
+data from manual entry, a CSV/TXT file or the Calc selection, plus an optional
+auto best-fit to compare against), 3D surface z=f(x,y), 3D cylindrical
+z=f(r,theta), 3D spherical r=f(theta,phi), and 3D parametric
 surface x,y,z(u,v). Includes an Examples dropdown (up to 5 per type) that fills
 the fields, colormap selection for 3D surfaces, and pi input in ranges
 (pi, 2pi, pi/2).
@@ -29,8 +32,9 @@ and a wide function set (sin, cos, exp, log, sqrt, gamma, zeta, erf, besselj, �
 
 IMPORTANT — REQUIREMENTS:
 Plotting runs in your system Python 3, which must have SymPy, NumPy and
-Matplotlib installed:
-    python3 -m pip install sympy numpy matplotlib
+Matplotlib installed (SciPy is additionally needed for the non-linear curve
+fits — exp, log, power, gaussian):
+    python3 -m pip install sympy numpy matplotlib scipy
 Works on Linux and Windows.
 
 LICENSE:
@@ -41,6 +45,16 @@ Writer / Calc / Impress / Draw — Tools / Education / Science
 
 TAGS:
 plot, graph, math, sympy, matplotlib, function, 3d, parametric, polar, implicit, chart, education, science
+
+RELEASE NOTES (0.9.0):
+New Curve fit plot type: fit x y data with a linear, polynomial, exponential,
+logarithmic, power or gaussian model; the equation and R² are shown in the
+legend. Data can be typed in, loaded from a CSV/TXT file, or read from the
+current Calc selection (comma decimals and a header row as the axis name are
+recognised, and the axis limits auto-fit the data). An optional "+ best"
+overlay picks the most trustworthy model automatically (complexity-penalised
+adjusted R²) so you can compare it with your own choice. Non-linear fits use
+SciPy; linear/polynomial fits and all other plot types do not.
 
 RELEASE NOTES (0.8.0):
 Three new 2D plot types: inequalities (up to 2, with shaded regions and their

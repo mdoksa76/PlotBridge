@@ -60,6 +60,7 @@ REPORT (stdout JSON): {"ok": true, "path": "...", "format": "svg", "n": N}
 
 import sys
 import os
+import re
 import json
 import argparse
 
@@ -346,16 +347,39 @@ def build_2d(spec):
     analysis = {}
     n_ok = 0
     for s in funcs:
-        expr = _parse(s, {_X})
+        # vertical line: "x = c" (c a number or constant expr like pi, 2pi).
+        # y = f(x) can't represent a vertical, so draw it with axvline.
+        mvert = re.match(r"^\s*x\s*=\s*(.+)$", s, re.IGNORECASE)
+        if mvert:
+            try:
+                cexpr = _parse(mvert.group(1), set())  # no free vars allowed
+                if cexpr.free_symbols:
+                    raise ValueError("x = … must be a constant (e.g. x = 3).")
+                xc = float(cexpr)
+                ax.axvline(xc, label=s, linewidth=1.6)
+                n_ok += 1
+                continue
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError("Could not read vertical line '%s'." % s)
+        # allow a leading "y =" for the normal case (y = sin(x) → sin(x)),
+        # but keep the original text as the legend label
+        label = s
+        mh = re.match(r"^\s*y\s*=\s*(.+)$", s, re.IGNORECASE)
+        rhs = mh.group(1) if mh else s
+        expr = _parse(rhs, {_X})
         f = sp.lambdify(_X, expr, modules=["numpy"])
         with np.errstate(all="ignore"):
-            ys = np.asarray(f(xs), dtype=float)
+            # *ones_like broadcasta konstantu/izraz-bez-x na punu duljinu xs
+            # (inače lambdify vrati skalar → "shapes (N,) and (1,)")
+            ys = np.asarray(f(xs) * np.ones_like(xs), dtype=float)
             ys = np.where(np.isfinite(ys), ys, np.nan)
         # break the line across vertical asymptotes (e.g. 1/x, tan x):
         # where the slope between neighbours is huge AND the values straddle
         # a pole, insert NaN so matplotlib doesn't draw a fake vertical line
         ys = _break_asymptotes(xs, ys)
-        ax.plot(xs, ys, label=s, linewidth=1.6)
+        ax.plot(xs, ys, label=label, linewidth=1.6)
         n_ok += 1
         if any(analyze.get(k) for k in ("roots", "extrema", "singularities")) \
                 or analyze.get("derivatives"):
@@ -469,6 +493,12 @@ def build_polar(spec):
     if fmt not in ("svg", "png"):
         raise ValueError("format must be 'svg' or 'png'.")
 
+    # dopustiti negativan r? (default DA — "potpuna" rosa kao Wolfram:
+    # točke s r<0 crtaju se kao |r| na kutu θ+π). Ako NE, crta se samo r>=0.
+    allow_neg = spec.get("allow_neg_r")
+    if allow_neg is None:
+        allow_neg = True
+
     th = np.linspace(tmin, tmax, samples)
     fig = plt.figure(figsize=_figsize(spec))
     ax = fig.add_subplot(111, projection="polar")
@@ -482,7 +512,22 @@ def build_polar(spec):
         with np.errstate(all="ignore"):
             r = np.broadcast_to(np.asarray(f(th), float), th.shape)
             r = np.where(np.isfinite(r), r, np.nan)
-        ax.plot(th, r, label=s, linewidth=1.6)
+        if allow_neg:
+            # zrcali negativan r kroz ishodište: |r| na θ+π.
+            # matplotlib inače negativan r crta na produženoj radijalnoj osi
+            # (pogrešan oblik), pa to radimo sami.
+            th_plot = np.where(r < 0, th + np.pi, th)
+            r_plot = np.abs(r)
+            # prekini liniju na prijelazu predznaka (r==0) da se latice ne
+            # spoje ružnom spojnicom kroz ishodište
+            sign = np.sign(r)
+            brk = np.where(np.diff(sign) != 0)[0] + 1
+            th_plot = np.insert(th_plot, brk, np.nan)
+            r_plot = np.insert(r_plot, brk, np.nan)
+            ax.plot(th_plot, r_plot, label=s, linewidth=1.6)
+        else:
+            r_pos = np.where(r >= 0, r, np.nan)
+            ax.plot(th, r_pos, label=s, linewidth=1.6)
         n_ok += 1
 
     # --- orientation (default: 0 at right/East, counter-clockwise) ---
@@ -650,6 +695,40 @@ def build_3d(spec):
     return _render_surface3d(spec, X, Y, Z, "z = " + expr_str, cmap, colorbar, fmt)
 
 
+def _nice_step(span, target_ticks=6):
+    """Odaberi 'lijep' korak (1·10^k, 2·10^k, 5·10^k) tako da os ima otprilike
+    target_ticks oznaka — izbjegava pregust grid i preklapanje brojki."""
+    if not np.isfinite(span) or span <= 0:
+        return None
+    raw = span / max(1, target_ticks)
+    mag = 10.0 ** np.floor(np.log10(raw))
+    for m in (1, 2, 5, 10):
+        if m * mag >= raw:
+            return m * mag
+    return 10 * mag
+
+
+def _nice_limits(data, pad=0.08, target_ticks=6):
+    """Iz podataka (array) vrati (lo, hi, major_step): granice uvećane za ~pad
+    i zaokružene na višekratnik lijepog koraka. (None,None,None) ako nema
+    konačnih vrijednosti."""
+    arr = np.asarray(data, float)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return None, None, None
+    lo, hi = float(arr.min()), float(arr.max())
+    if hi <= lo:
+        hi = lo + 1.0
+    span = hi - lo
+    lo -= pad * span
+    hi += pad * span
+    step = _nice_step(hi - lo, target_ticks)
+    if step:
+        lo = np.floor(lo / step) * step
+        hi = np.ceil(hi / step) * step
+    return lo, hi, step
+
+
 def _render_surface3d(spec, X, Y, Z, label, cmap, colorbar, fmt):
     """Shared 3D surface rendering: surface + colorbar + name legend + Z range
     + common axes/view. Used by all 3D surface kinds (cartesian, cylindrical,
@@ -671,12 +750,35 @@ def _render_surface3d(spec, X, Y, Z, label, cmap, colorbar, fmt):
                   bbox_to_anchor=(1.18, 1.02), fontsize="small",
                   framealpha=0.85)
 
-    zrange = spec.get("zrange")
-    if zrange:
-        try:
-            ax.set_zlim(float(zrange[0]), float(zrange[1]))
-        except Exception:
-            pass
+    # graph (cartesian) axis limits:
+    #  - user value wins
+    #  - empty → auto-fit to the computed surface (padded) with a non-crowded
+    #    major step, so labels on the 3D scales don't overlap
+    grid = spec.get("grid") or {}
+    auto_major = {}
+    for key, setter, data, gkey in (
+            ("xrange", ax.set_xlim, X, "x_major"),
+            ("yrange", ax.set_ylim, Y, "y_major"),
+            ("zrange", ax.set_zlim, Z, "z_major")):
+        rng = spec.get(key)
+        if rng and rng[0] is not None and rng[1] is not None:
+            try:
+                setter(float(rng[0]), float(rng[1]))
+            except Exception:
+                pass
+        else:
+            lo, hi, step = _nice_limits(data)
+            if lo is not None:
+                setter(lo, hi)
+                # only auto-set the step if the user didn't give one
+                if not grid.get(gkey):
+                    auto_major[gkey] = step
+    if auto_major:
+        # merge auto steps into a grid copy so core3d uses them
+        g2 = dict(grid)
+        g2.update(auto_major)
+        spec = dict(spec)
+        spec["grid"] = g2
 
     core3d(ax, spec)
     fig.tight_layout()
@@ -685,9 +787,15 @@ def _render_surface3d(spec, X, Y, Z, label, cmap, colorbar, fmt):
 
 
 def _two_ranges(spec, da, db):
-    """Return ((amin,amax),(bmin,bmax)) from xrange/yrange, with defaults."""
-    xr = spec.get("xrange")
-    yr = spec.get("yrange")
+    """Vrati ((amin,amax),(bmin,bmax)) za dvije PARAMETARSKE domene ploha.
+    Čita param1_range/param2_range (vlastita domenska polja); radi kompatibilnosti
+    pada natrag na xrange/yrange ako param ključevi nisu zadani."""
+    xr = spec.get("param1_range")
+    if xr is None:
+        xr = spec.get("xrange")
+    yr = spec.get("param2_range")
+    if yr is None:
+        yr = spec.get("yrange")
     a = (float(xr[0]), float(xr[1])) if (xr and xr[0] is not None
                                          and xr[1] is not None) else da
     b = (float(yr[0]), float(yr[1])) if (yr and yr[0] is not None
@@ -826,6 +934,136 @@ def _ineq_mask(s, Xg, Yg):
     return mask, s, D, closed
 
 
+def _ineq_as_y(s):
+    """Ako je nejednakost oblika 'y OP f(x)' ili 'f(x) OP y' (jedna strana je
+    goli y), vrati (op, f_izraz) normalizirano na y OP f(x); inače None."""
+    m = _INEQ_RE.match(s)
+    if not m:
+        return None
+    lhs_s, op, rhs_s = m.group(1), m.group(2), m.group(3)
+    op = op.replace("=<", "<=").replace("=>", ">=")
+    lhs = _parse(lhs_s, {_X, _Y})
+    rhs = _parse(rhs_s, {_X, _Y})
+    if lhs == _Y and _Y not in rhs.free_symbols:
+        return op, rhs                      # y OP f(x)
+    if rhs == _Y and _Y not in lhs.free_symbols:
+        flip = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}[op]
+        return flip, lhs                    # f(x) OP y  →  y FLIP f(x)
+    return None
+
+
+def _ineq_as_x(s):
+    """Ako je nejednakost samo u x (bez y), vrati (op, g_izraz) gdje je
+    g(x) OP 0; inače None."""
+    m = _INEQ_RE.match(s)
+    if not m:
+        return None
+    lhs_s, op, rhs_s = m.group(1), m.group(2), m.group(3)
+    op = op.replace("=<", "<=").replace("=>", ">=")
+    lhs = _parse(lhs_s, {_X, _Y})
+    rhs = _parse(rhs_s, {_X, _Y})
+    g = lhs - rhs
+    if _Y in g.free_symbols:
+        return None
+    return op, g
+
+
+def _fmt_num(v):
+    """Lijep ispis granice intervala: egzaktno gdje je kratko (√2, π, razlomak),
+    inače zaokruženo na 4 zn. mjesta."""
+    try:
+        v = sp.nsimplify(v, [sp.pi, sp.sqrt(2), sp.sqrt(3), sp.E],
+                         rational=False)
+    except Exception:
+        pass
+    s = sp.sstr(v)
+    if len(s) > 10 or "." in s and s.replace(".", "").replace("-", "").isdigit():
+        try:
+            s = ("%.4g" % float(v))
+        except Exception:
+            pass
+    s = s.replace("sqrt", "√").replace("pi", "π").replace("**", "^") \
+         .replace("*", "").replace("oo", "∞")
+    s = re.sub(r"√\(([^()]+)\)", r"√\1", s)   # √(2) → √2
+    return s
+
+
+def _fmt_interval(iv):
+    """Jedan sympy Interval → '(a, b)' / '[a, b]' s lijepim granicama."""
+    lo = _fmt_num(iv.start)
+    hi = _fmt_num(iv.end)
+    lb = "(" if iv.left_open else "["
+    rb = ")" if iv.right_open else "]"
+    return "%s%s, %s%s" % (lb, lo, hi, rb)
+
+
+def _fmt_set(sol):
+    """Sympy skup rješenja → čitljiv string intervala (ili unije), ili None."""
+    try:
+        if sol == sp.S.EmptySet:
+            return "∅"
+        if sol == sp.S.Reals:
+            return "ℝ"
+        if isinstance(sol, sp.Interval):
+            return _fmt_interval(sol)
+        if isinstance(sol, sp.Union):
+            parts = [_fmt_interval(a) for a in sol.args
+                     if isinstance(a, sp.Interval)]
+            if len(parts) == len(sol.args):
+                return " ∪ ".join(parts)
+        return sp.sstr(sol)
+    except Exception:
+        return None
+
+
+def _intersection_text(funcs):
+    """Pokušaj izračunati interval presjeka za LAGANE slučajeve:
+      - obje nejednakosti su 1D u x  → presjek skupova rješenja u x
+      - obje su oblika y OP f(x)      → raspon x gdje je y-traka neprazna
+    Vrati string 'x ∈ …' ili None ako se ne da lako/smisleno."""
+    if len(funcs) != 2:
+        return None
+    # slučaj A: obje 1D u x
+    xa, xb = _ineq_as_x(funcs[0]), _ineq_as_x(funcs[1])
+    if xa and xb:
+        try:
+            rel = {"<": sp.StrictLessThan, "<=": sp.LessThan,
+                   ">": sp.StrictGreaterThan, ">=": sp.GreaterThan}
+            s1 = sp.solve_univariate_inequality(
+                rel[xa[0]](xa[1], 0), _X, relational=False)
+            s2 = sp.solve_univariate_inequality(
+                rel[xb[0]](xb[1], 0), _X, relational=False)
+            inter = s1.intersect(s2)
+            t = _fmt_set(inter)
+            return ("x ∈ " + t) if t else None
+        except Exception:
+            return None
+    # slučaj B: obje y OP f(x) → presjek je traka; x-raspon gdje postoji
+    ya, yb = _ineq_as_y(funcs[0]), _ineq_as_y(funcs[1])
+    if ya and yb:
+        lowers = [(op, f) for op, f in (ya, yb) if op in (">", ">=")]
+        uppers = [(op, f) for op, f in (ya, yb) if op in ("<", "<=")]
+        if not lowers or not uppers:
+            return None  # obje gornje ili obje donje → traka neomeđena, preskoči
+        try:
+            up = sp.Min(*[f for _, f in uppers]) if len(uppers) > 1 \
+                else uppers[0][1]
+            lo = sp.Max(*[f for _, f in lowers]) if len(lowers) > 1 \
+                else lowers[0][1]
+            # rub x₀ (gdje up=lo) je UKLJUČEN samo ako SVE nejednakosti koje
+            # omeđuju tu stranu dopuštaju jednakost (≤/≥) — tad točka y=up=lo
+            # zadovoljava obje. Inače je rub otvoren.
+            all_closed = all(op in ("<=", ">=") for op, _ in (ya, yb))
+            rel = sp.GreaterThan if all_closed else sp.StrictGreaterThan
+            sol = sp.solve_univariate_inequality(
+                rel(up - lo, 0), _X, relational=False)
+            t = _fmt_set(sol)
+            return ("x ∈ " + t) if t else None
+        except Exception:
+            return None
+    return None
+
+
 def build_inequalities(spec):
     """Do dvije nejednakosti. Svaka se sjenča svijetlo svojom bojom; ako su
     dvije, presjek (gdje OBJE vrijede) se dodatno zasjenča zasićeno."""
@@ -889,6 +1127,7 @@ def build_inequalities(spec):
             pass
 
     # presjek zasićeno
+    inter_text = None
     if len(masks) == 2:
         inter = masks[0] & masks[1]
         layer = np.zeros(inter.shape + (4,), float)
@@ -897,14 +1136,30 @@ def build_inequalities(spec):
         layer[..., 3] = np.where(inter, 0.55, 0.0)
         ax.imshow(layer, origin="lower", extent=extent, aspect="auto",
                   interpolation="nearest", zorder=-2)
+        # pokušaj egzaktni interval presjeka (samo lagani slučajevi)
+        try:
+            inter_text = _intersection_text(funcs)
+        except Exception:
+            inter_text = None
+        lbl = "intersection"
+        if inter_text:
+            lbl = "intersection:  " + inter_text
         handles.append(matplotlib.patches.Patch(
-            facecolor="#2ca02c", alpha=0.75, label="intersection"))
+            facecolor="#2ca02c", alpha=0.75, label=lbl))
 
     ax.set_xlim(xmin, xmax)
     ax.set_ylim(ymin, ymax)
     core2d(ax, spec)
     if legend and handles:
-        ax.legend(handles=handles, loc="best", fontsize="small")
+        if inter_text:
+            # interval zna biti dug → legenda ISPOD plota (više horizontalnog
+            # prostora, ne steže širinu grafa)
+            ax.legend(handles=handles, loc="upper center",
+                      bbox_to_anchor=(0.5, -0.12), fontsize="small",
+                      framealpha=0.9, ncol=1, borderaxespad=0.0)
+        else:
+            # pojedinačne nejednakosti (bez intervala) → normalno, unutra
+            ax.legend(handles=handles, loc="best", fontsize="small")
     fig.tight_layout()
     path = _save(fig, spec, fmt)
     return {"ok": True, "path": path, "format": fmt, "n": len(funcs)}
@@ -1121,10 +1376,385 @@ def build_integral(spec):
 
 
 # ==========================================================================
+# FIT (podaci + prilagodba krivulje)
+# ==========================================================================
+def _one_number(tok):
+    """Pretvori jedan token u float. HR decimalni zarez → točka. Vrati None
+    ako token nije broj. (Separatori su već maknuti prije ovoga.)"""
+    t = tok.strip().replace("−", "-")  # unicode minus
+    if not t:
+        return None
+    # ako ima JEDAN zarez i nema točke → zarez je decimala (HR); inače makni
+    # zareze (bili bi separator tisućica, ali ovdje su rijetki)
+    if t.count(",") == 1 and "." not in t:
+        t = t.replace(",", ".")
+    else:
+        t = t.replace(",", "")
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def _split_line(line, sep):
+    """Podijeli redak zadanim separatorom; za 'ws' po bilo kojem bijelom
+    prostoru. Vrati listu ne-praznih tokena."""
+    if sep == "ws":
+        parts = re.split(r"\s+", line.strip())
+    else:
+        parts = line.split(sep)
+    return [p for p in parts if p.strip() != ""]
+
+
+def _parse_points(text):
+    """Parsiraj multiline tekst (ili CSV sadržaj) u listu (x, y) parova.
+    BLOCK-VOTING: isprobaj više strategija separatora na CIJELOM bloku i uzmi
+    onu koja daje najviše redaka s TOČNO 2 broja. Decimalni zarez (HR) se
+    podržava jer separator nikad nije zarez u strategijama B/C/ws."""
+    # očisti: makni komentare (#), prazne retke, mogući BOM
+    raw = text.replace("﻿", "")
+    lines = []
+    for ln in raw.splitlines():
+        ln = ln.split("#", 1)[0].strip()
+        if ln:
+            lines.append(ln)
+    if not lines:
+        return []
+
+    # strategije separatora (decimalni ZAREZ se tolerira jer separator ≠ zarez,
+    # osim u strategiji "comma" gdje je zarez separator a decimala točka)
+    strategies = ["tab", ";", "ws", ","]
+    best, best_score = None, -1
+    for sep in strategies:
+        pts, ok = [], 0
+        for ln in lines:
+            toks = _split_line(ln, "ws" if sep == "ws" else sep)
+            if len(toks) != 2:
+                pts.append(None)
+                continue
+            if sep == ",":
+                # zarez je separator → decimale moraju biti točka
+                a = _one_number(toks[0].replace(",", ""))
+                b = _one_number(toks[1].replace(",", ""))
+            else:
+                a = _one_number(toks[0])
+                b = _one_number(toks[1])
+            if a is not None and b is not None:
+                pts.append((a, b)); ok += 1
+            else:
+                pts.append(None)
+        if ok > best_score:
+            best_score, best = ok, pts
+    pairs = [p for p in (best or []) if p is not None]
+    return pairs
+
+
+# fit modeli: ime → (funkcija(x, *params), broj_param, latex-ish ispis)
+def _fit_models():
+    def f_exp(x, a, b, c):
+        return a * np.exp(b * x) + c
+
+    def f_log(x, a, b):
+        return a * np.log(x) + b
+
+    def f_pow(x, a, b):
+        return a * np.power(x, b)
+
+    def f_gauss(x, a, mu, sig, c):
+        return a * np.exp(-((x - mu) ** 2) / (2.0 * sig ** 2)) + c
+    return {
+        "exp": (f_exp, 3),
+        "log": (f_log, 2),
+        "power": (f_pow, 2),
+        "gaussian": (f_gauss, 4),
+    }
+
+
+def _fmt_coef(v):
+    return ("%.4g" % v)
+
+
+def _join_terms(terms):
+    """Spoji (koef, 'x^k') članove u 'a·x^2 − b·x + c' s pravim predznacima."""
+    out = ""
+    for i, (v, suffix) in enumerate(terms):
+        sign = "−" if v < 0 else "+"
+        mag = _fmt_coef(abs(v))
+        piece = (mag + suffix) if suffix else mag
+        if i == 0:
+            out = ("−" + piece) if v < 0 else piece
+        else:
+            out += " %s %s" % (sign, piece)
+    return out
+
+
+def _fit_equation(model, p, deg=None):
+    """Čitljiva jednadžba fita iz parametara."""
+    c = [_fmt_coef(v) for v in p]
+    if model == "linear":
+        return "y = " + _join_terms([(p[0], "·x"), (p[1], "")])
+    if model == "polynomial":
+        # p su koeficijenti najvišeg stupnja prvo (numpy.polyfit)
+        n = len(p) - 1
+        terms = []
+        for i, v in enumerate(p):
+            power = n - i
+            suffix = "" if power == 0 else ("·x" if power == 1 else "·x^%d" % power)
+            terms.append((v, suffix))
+        return "y = " + _join_terms(terms)
+    def signed(v):  # ' + 0.2' / ' − 0.2'
+        return (" − " if v < 0 else " + ") + _fmt_coef(abs(v))
+    if model == "exp":
+        return "y = %s·e^(%s·x)%s" % (c[0], c[1], signed(p[2]))
+    if model == "log":
+        return "y = " + _join_terms([(p[0], "·ln(x)"), (p[1], "")])
+    if model == "power":
+        return "y = %s·x^%s" % (c[0], c[1])
+    if model == "gaussian":
+        return "y = %s·exp(−(x−%s)²/(2·%s²))%s" % (
+            c[0], c[1], c[2], signed(p[3]))
+    return "y = f(x)"
+
+
+def _fit_p0(model, xs, ys):
+    """Data-driven initial guesses for the non-linear models so curve_fit
+    converges from the right basin (direction and asymptote taken from the
+    points, not a fixed [1,1,1])."""
+    xspan = (np.ptp(xs) or 1.0)
+    yspan = (np.ptp(ys) or 1.0)
+    rising = ys[-1] >= ys[0]
+    if model == "exp":
+        # a·e^(b·x) + c : c is the asymptote the tail approaches (≈ data min for
+        # a monotone decay/growth that saturates)
+        c0 = ys.min()
+        a0 = ys[0] - c0
+        if a0 == 0:
+            a0 = yspan or 1.0
+        ratio = (ys[-1] - c0) / a0
+        if ratio > 0:
+            b0 = np.log(ratio) / xspan
+        else:
+            b0 = (1.0 if rising else -1.0) / xspan
+        return [a0, b0, c0]
+    if model == "power":
+        # a·x^b : log–log slope gives b, intercept gives a
+        try:
+            b0, la = np.polyfit(np.log(xs), np.log(np.abs(ys) + 1e-9), 1)
+            a0 = np.exp(la)
+            return [a0, b0]
+        except Exception:
+            return [1.0, 1.0]
+    if model == "gaussian":
+        # a·exp(−(x−μ)²/(2σ²)) + d : peak at the extreme y, width ~ quarter span
+        d0 = ys.min()
+        ipk = int(np.argmax(np.abs(ys - d0)))
+        a0 = ys[ipk] - d0
+        mu0 = xs[ipk]
+        sig0 = xspan / 4.0 or 1.0
+        return [a0, mu0, sig0, d0]
+    if model == "log":
+        # a·ln(x) + b : linear in ln(x)
+        try:
+            a0, b0 = np.polyfit(np.log(xs), ys, 1)
+            return [a0, b0]
+        except Exception:
+            return [1.0, 1.0]
+    return None
+
+
+def _fit_one(model, xs, ys, deg=2):
+    """Fit a single model to (xs, ys). Returns a dict with the fitted sampler,
+    the readable equation, R², adjusted R² and the parameter count — or None if
+    the model can't be fitted to this data (e.g. log on x ≤ 0, no convergence)."""
+    from scipy.optimize import curve_fit
+    try:
+        if model == "linear":
+            p = np.polyfit(xs, ys, 1)
+            sampler = lambda x, _p=p: np.polyval(_p, x)
+            eqn = _fit_equation("linear", p)
+            k = 2
+        elif model == "polynomial":
+            d = max(1, min(int(deg), 10))
+            if len(xs) <= d:
+                return None
+            p = np.polyfit(xs, ys, d)
+            sampler = lambda x, _p=p: np.polyval(_p, x)
+            eqn = _fit_equation("polynomial", p)
+            k = d + 1
+        else:
+            models = _fit_models()
+            if model not in models:
+                return None
+            func, k = models[model]
+            if model in ("log", "power") and np.any(xs <= 0):
+                return None
+            p0 = _fit_p0(model, xs, ys)
+            import warnings
+            with warnings.catch_warnings():
+                # a perfect fit gives zero residual → covariance can't be
+                # estimated; harmless, so keep the console clean
+                warnings.simplefilter("ignore")
+                p, _ = curve_fit(func, xs, ys, p0=p0, maxfev=20000)
+            sampler = lambda x, _f=func, _p=p: _f(x, *_p)
+            eqn = _fit_equation(model, p)
+    except Exception:
+        return None
+
+    yhat = sampler(xs)
+    if not np.all(np.isfinite(yhat)):
+        return None
+    # sanity: reject a fit whose shape parameters wander far outside the data
+    # (e.g. a "gaussian" with its peak at x = −36 mimicking an exponential —
+    # a great R² for a meaningless model). Guards against false perfectionism.
+    xlo, xhi = float(np.min(xs)), float(np.max(xs))
+    xspan = (xhi - xlo) or 1.0
+    if model == "gaussian":
+        mu = p[1]
+        if not (xlo - xspan <= mu <= xhi + xspan):
+            return None
+    elif model == "exp":
+        # a near-zero rate on a wide-amplitude term is just a disguised line
+        if abs(p[1]) < 1e-6 and abs(p[0]) > 10.0 * (abs(np.ptp(ys)) or 1.0):
+            return None
+    ss_res = float(np.sum((ys - yhat) ** 2))
+    ss_tot = float(np.sum((ys - np.mean(ys)) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
+    # adjusted R² penalises parameter count so a wiggly high-degree polynomial
+    # doesn't win just by threading every point
+    n = len(xs)
+    if n - k - 1 > 0 and ss_tot > 0:
+        adj = 1.0 - (1.0 - r2) * (n - 1.0) / (n - k - 1.0)
+    else:
+        adj = r2
+    return {"model": model, "sampler": sampler, "eqn": eqn,
+            "r2": r2, "adj": adj, "k": k}
+
+
+def _best_fit(xs, ys):
+    """Try the standard models and return the most trustworthy one. Models are
+    ranked from simple to complex; a more complex model only wins if its
+    adjusted R² is clearly better (parsimony), so a wiggly high-degree
+    polynomial doesn't beat a clean exp by a rounding error."""
+    # (model, degree, complexity rank) — lower rank = simpler/preferred on ties
+    plan = [("linear", None, 1), ("exp", None, 2), ("log", None, 2),
+            ("power", None, 2), ("polynomial", 2, 3), ("gaussian", None, 3),
+            ("polynomial", 3, 4)]
+    MARGIN = 0.01   # a step up in complexity must buy at least this much adj R²
+    best = None
+    for mdl, d, rank in plan:
+        res = _fit_one(mdl, xs, ys, deg=(d or 2))
+        if res is None:
+            continue
+        res["rank"] = rank
+        if mdl == "polynomial":
+            res["model"] = "poly%d" % d
+        if best is None:
+            best = res
+            continue
+        if res["rank"] <= best["rank"]:
+            # same or simpler: win on any improvement
+            if res["adj"] > best["adj"]:
+                best = res
+        else:
+            # more complex: must clear the parsimony margin
+            if res["adj"] > best["adj"] + MARGIN:
+                best = res
+    return best
+
+
+def build_fit(spec):
+    """Prilagodba krivulje točkama (scatter + fit). Modeli: linear, polynomial
+    (stupanj), exp, log, power, gaussian. Legenda: jednadžba fita + R².
+    Kvačica 'compare' doda i automatski najbolji model (po adjusted R²)."""
+    # scipy is imported lazily inside _fit_one (only the non-linear models need
+    # it); linear/polynomial fits work with numpy alone.
+
+    # točke: ili već parsirane u spec['points'], ili sirovi tekst
+    pts = spec.get("points")
+    if not pts:
+        pts = _parse_points(spec.get("data", "") or "")
+    pts = [(float(a), float(b)) for a, b in pts]
+    if len(pts) < 2:
+        raise ValueError("Enter at least 2 data points (x y per line).")
+    xs = np.array([p[0] for p in pts], float)
+    ys = np.array([p[1] for p in pts], float)
+    order = np.argsort(xs)
+    xs, ys = xs[order], ys[order]
+
+    model = (spec.get("model") or "linear").lower()
+    deg = int(spec.get("degree", 2) or 2)
+    legend = bool(spec.get("legend", True))
+    fmt = (spec.get("format") or "svg").lower()
+    if fmt not in ("svg", "png"):
+        raise ValueError("format must be 'svg' or 'png'.")
+
+    # fit
+    # user's chosen model — the primary fit; errors here are reported (unlike
+    # the silent skips inside the best-fit search)
+    if model not in ("linear", "polynomial"):
+        try:
+            import scipy.optimize  # noqa: F401
+        except Exception:
+            raise ValueError(
+                "The %s fit needs SciPy. Install it in the system Python "
+                "(e.g. 'pip install scipy' or the python3-scipy package), or "
+                "use the linear/polynomial fit, which need only NumPy." % model)
+    if model in ("log", "power") and np.any(xs <= 0):
+        raise ValueError("%s fit needs x > 0 for all points." % model)
+    main = _fit_one(model, xs, ys, deg=deg)
+    if main is None:
+        raise ValueError("Couldn't fit a %s model to this data." % model)
+    r2 = main["r2"]
+    eqn = main["eqn"]
+
+    xg = np.linspace(xs.min(), xs.max(), 400)
+
+    fig, ax = plt.subplots(figsize=_figsize(spec))
+    ax.scatter(xs, ys, s=28, color="#1f77b4", zorder=3, label="data (%d pts)"
+               % len(xs))
+    ax.plot(xg, main["sampler"](xg), color="#d62728", linewidth=1.8, zorder=2,
+            label="%s   (R² = %.4f)" % (eqn, r2))
+
+    # optional: overlay the complexity-penalised best fit so the user can judge
+    # whether it beats their own idea — their model stays the primary curve
+    best_info = None
+    if bool(spec.get("compare")):
+        best = _best_fit(xs, ys)
+        if best is not None:
+            same = (best["model"] == model) or (
+                abs(best["r2"] - r2) < 1e-4 and best["k"] >= main["k"])
+            best_info = {"model": best["model"], "r2": best["r2"],
+                         "equation": best["eqn"], "same_as_chosen": bool(same)}
+            if not same:
+                ax.plot(xg, best["sampler"](xg), color="#2ca02c",
+                        linewidth=1.4, linestyle="--", zorder=1,
+                        label="best: %s = %s   (R² = %.4f)"
+                        % (best["model"], best["eqn"], best["r2"]))
+
+    xr = spec.get("xrange")
+    yr = spec.get("yrange")
+    if xr and xr[0] is not None and xr[1] is not None:
+        ax.set_xlim(float(xr[0]), float(xr[1]))
+    if yr and yr[0] is not None and yr[1] is not None:
+        ax.set_ylim(float(yr[0]), float(yr[1]))
+    core2d(ax, spec)
+    if legend:
+        ax.legend(loc="best", fontsize="small")
+    fig.tight_layout()
+    path = _save(fig, spec, fmt)
+    out = {"ok": True, "path": path, "format": fmt, "n": len(xs),
+           "model": model, "r2": r2, "equation": eqn}
+    if best_info is not None:
+        out["best"] = best_info
+    return out
+
+
+# ==========================================================================
 # DISPATCHER
 # ==========================================================================
 _BUILDERS = {
     "2d": build_2d,
+    "fit": build_fit,
     "parametric": build_parametric,
     "polar": build_polar,
     "implicit": build_implicit,
